@@ -22,19 +22,6 @@ SELECT job_id, run_id, max(run_name) AS run_name,
  GROUP BY workspace_id, job_id, run_id
 """
 
-# List prices, not the bill. Always sum: corrections are rows with a negative quantity.
-COST_SQL = """
-SELECT u.usage_metadata.job_id AS job_id, sum(u.usage_quantity * p.pricing.default) AS list_cost_usd
-  FROM system.billing.usage AS u
-  JOIN system.billing.list_prices AS p
-    ON p.cloud = u.cloud AND p.sku_name = u.sku_name
-   AND u.usage_start_time >= p.price_start_time
-   AND (p.price_end_time IS NULL OR u.usage_start_time < p.price_end_time)
- WHERE u.usage_metadata.job_id IS NOT NULL
-   AND u.usage_date >= current_date() - INTERVAL {days} DAYS
- GROUP BY u.usage_metadata.job_id
-"""
-
 ADMIN_SCHEMA = "system.lakeflow"
 OWN_RUNS_SCHEMA = "system.lakeflow_by_principal"  # what somebody who is not an account admin can read
 
@@ -44,10 +31,6 @@ NOT_A_RUN = {"SKIPPED"}  # it never started, so it neither succeeded nor failed
 
 def runs_query(days: int, *, own_runs_only: bool = False) -> str:
     return RUNS_SQL.format(schema=OWN_RUNS_SCHEMA if own_runs_only else ADMIN_SCHEMA, days=int(days))
-
-
-def cost_query(days: int) -> str:
-    return COST_SQL.format(days=int(days))
 
 
 def to_records(rows: Iterable[dict[str, Any]], pipelines: dict[str, str]) -> list[RunRecord]:

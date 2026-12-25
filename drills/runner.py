@@ -13,6 +13,7 @@ import psycopg
 
 from drills.lab import Lab
 from drills.reconcile import reconcile
+from reliability.timescale import SCALE
 
 RESULTS = Path(__file__).resolve().parent / "results" / "drills.jsonl"
 
@@ -164,7 +165,7 @@ def run_drill(
         "rows_lost": final.lost,
         "rows_duplicated": final.duplicated,
         "limit_s": limit,
-        "time_scale": 12,
+        "time_scale": SCALE,
         "evidence": evidence,
     }
     append(result, out)
