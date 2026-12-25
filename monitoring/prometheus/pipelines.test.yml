@@ -1,0 +1,100 @@
+rule_files: [pipelines.rules.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: a dead run pages after five minutes
+    interval: 1m
+    input_series:
+      - {series: 'pipeline_running_seconds{pipeline="orders"}', values: "_x10 30+60x20"}
+      - {series: 'pipeline_typical_duration_seconds{pipeline="orders"}', values: "4x31"}
+    alert_rule_test:
+      - {eval_time: 14m, alertname: PipelineRunStuck, exp_alerts: []}
+      - eval_time: 17m
+        alertname: PipelineRunStuck
+        exp_alerts:
+          - exp_labels: {pipeline: orders, severity: page}
+            exp_annotations:
+              summary: A run of orders takes far longer than usual or is dead
+              runbook: docs/runbook.md#stuck-run
+
+  - name: one slow run does not page
+    interval: 1m
+    input_series:
+      - {series: 'pipeline_running_seconds{pipeline="orders"}', values: "_x10 30+60x3 _x20"}
+      - {series: 'pipeline_typical_duration_seconds{pipeline="orders"}', values: "4x31"}
+    alert_rule_test:
+      - {eval_time: 14m, alertname: PipelineRunStuck, exp_alerts: []}
+      - {eval_time: 20m, alertname: PipelineRunStuck, exp_alerts: []}
+
+  - name: a retry that succeeds needs no human, three failures in a row do
+    interval: 1m
+    input_series:
+      - {series: 'pipeline_consecutive_failures{pipeline="payments",error_type=""}', values: "0x4 _x4 0x4 _x9"}
+      - series: pipeline_consecutive_failures{pipeline="payments",error_type="InsufficientPrivilege"}
+        values: "_x4 1x1 2x1 _x4 1 2 3x6"
+    alert_rule_test:
+      - {eval_time: 8m, alertname: PipelineFailing, exp_alerts: []}
+      - eval_time: 18m
+        alertname: PipelineFailing
+        exp_alerts:
+          - exp_labels: {pipeline: payments, error_type: InsufficientPrivilege, severity: page}
+            exp_annotations:
+              summary: payments keeps failing with InsufficientPrivilege
+              runbook: docs/runbook.md#failing-pipeline
+
+  - name: an error check pages and a warn check opens a ticket
+    interval: 1m
+    input_series:
+      - {series: 'quality_check_failing{pipeline="payments",check="volume",severity="error"}', values: "0 1 1"}
+      - {series: 'quality_check_failing{pipeline="orders",check="rejected_share",severity="warn"}', values: "0 1 1"}
+    alert_rule_test:
+      - {eval_time: 0m, alertname: QualityCheckFailing, exp_alerts: []}
+      - eval_time: 2m
+        alertname: QualityCheckFailing
+        exp_alerts:
+          - exp_labels: {pipeline: payments, check: volume, severity: page}
+            exp_annotations:
+              summary: "payments fails the check volume: readers may be missing data"
+              runbook: docs/runbook.md#failing-quality-check
+          - exp_labels: {pipeline: orders, check: rejected_share, severity: ticket}
+            exp_annotations:
+              summary: orders fails the check rejected_share
+              runbook: docs/runbook.md#failing-quality-check
+
+  - name: the heartbeat always fires
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: {severity: none}
+            exp_annotations:
+              summary: The alerting system works
+              runbook: docs/runbook.md#heartbeat-lost
+
+  - name: the budget counts stale minutes against the 432 of a month, also on the first day
+    interval: 1m
+    input_series:
+      - {series: 'dataset:stale:bool{dataset="orders"}', values: "0x55 1x107 0x9"}     # 108 of 432 minutes
+    promql_expr_test:
+      - expr: dataset:freshness_budget_remaining:ratio_30d
+        eval_time: 170m
+        exp_samples:
+          - labels: dataset:freshness_budget_remaining:ratio_30d{dataset="orders"}
+            value: 0.75
+
+  - name: failed runs lower the success rate and raise the cost of the successful ones
+    interval: 1m
+    input_series:
+      - {series: 'pipeline_runs_total{pipeline="orders",status="success"}', values: "0+3x100"}
+      - {series: 'pipeline_runs_total{pipeline="orders",status="failed"}', values: "0+1x100"}
+      - {series: 'pipeline_compute_seconds_total{pipeline="orders"}', values: "0+36x100"}
+      - {series: 'compute_rate_usd_per_hour', values: "1x100"}
+    promql_expr_test:
+      - expr: pipeline:runs_success:ratio_7d
+        eval_time: 100m
+        exp_samples: [{labels: 'pipeline:runs_success:ratio_7d{pipeline="orders"}', value: 0.75}]
+      - expr: round(pipeline:cost_per_successful_run:usd_7d, 0.000001)      # 12 s of compute per success
+        eval_time: 100m
+        exp_samples: [{labels: '{pipeline="orders"}', value: 0.003333}]

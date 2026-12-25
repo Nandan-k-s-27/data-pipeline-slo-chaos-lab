@@ -1,0 +1,38 @@
+# GENERATED from monitoring/alertmanager/alertmanager.yml, every duration divided by 12.
+# Do not edit. Run: python -m reliability.timescale
+route:
+  receiver: notifier
+  group_by:
+  - alertname
+  - dataset
+  - pipeline
+  group_wait: 2s
+  group_interval: 25s
+  repeat_interval: 20m
+  routes:
+  - matchers:
+    - alertname="Watchdog"
+    receiver: heartbeat
+    group_wait: 1s
+    group_interval: 5s
+    repeat_interval: 4s
+  - matchers:
+    - severity="ticket"
+    receiver: notifier
+    repeat_interval: 6h
+inhibit_rules:
+- source_matchers:
+  - alertname="FreshnessBudgetFastBurn"
+  target_matchers:
+  - alertname="FreshnessBudgetSlowBurn"
+  equal:
+  - dataset
+receivers:
+- name: notifier
+  webhook_configs:
+  - url: http://notifier:8090/alerts
+    send_resolved: true
+- name: heartbeat
+  webhook_configs:
+  - url: http://notifier:8090/heartbeat
+    send_resolved: false

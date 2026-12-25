@@ -1,0 +1,9 @@
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!pipelines/**
+!reliability/**
+!docs/runbook.md
+!docker/airflow-start.sh
+**/__pycache__

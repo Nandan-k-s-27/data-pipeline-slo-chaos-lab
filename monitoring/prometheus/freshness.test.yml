@@ -1,0 +1,78 @@
+rule_files: [freshness.rules.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: a stalled load pages about nine minutes after it breaks its promise
+    interval: 1m
+    input_series:
+      - series: dataset_loaded_through_timestamp_seconds{dataset="orders"}
+        values: "0+60x180 10800+0x120"      # keeps up for 3 hours, then stops moving
+    alert_rule_test:
+      - {eval_time: 245m, alertname: FreshnessBudgetFastBurn, exp_alerts: []}
+      - eval_time: 251m
+        alertname: FreshnessBudgetFastBurn
+        exp_alerts:
+          - exp_labels: {dataset: orders, severity: page}
+            exp_annotations:
+              summary: orders is burning its freshness budget fast
+              runbook: docs/runbook.md#stale-dataset
+
+  - name: a five minute blip does not page
+    interval: 1m
+    input_series:
+      - series: dataset_loaded_through_timestamp_seconds{dataset="orders"}
+        values: "0+60x180 10800+0x64 14700+60x120"
+    alert_rule_test:
+      - {eval_time: 246m, alertname: FreshnessBudgetFastBurn, exp_alerts: []}
+      - {eval_time: 300m, alertname: FreshnessBudgetFastBurn, exp_alerts: []}
+
+  - name: the page stops within minutes of the recovery, although the hour still looks bad
+    interval: 1m
+    input_series:
+      - series: dataset_loaded_through_timestamp_seconds{dataset="orders"}
+        # More than 6 hours of history first. With less, 20 bad minutes are over 6% of what the
+        # six-hour window holds, and the page would stay longer than in a system that has been running.
+        values: "0+60x400 24000+0x80 28860+60x60"      # stale from 461m, fresh again from 481m
+    alert_rule_test:
+      - eval_time: 480m
+        alertname: FreshnessBudgetFastBurn
+        exp_alerts:
+          - exp_labels: {dataset: orders, severity: page}
+            exp_annotations:
+              summary: orders is burning its freshness budget fast
+              runbook: docs/runbook.md#stale-dataset
+      - {eval_time: 487m, alertname: FreshnessBudgetFastBurn, exp_alerts: []}
+
+  - name: a slow leak opens a ticket and does not page
+    interval: 1m
+    input_series:
+      # Every 200 minutes the load is late, and 6 of those minutes are stale: 3%, three times the budget.
+      - series: dataset:stale:bool{dataset="orders"}
+        values: "0x193 1x5 0x193 1x5 0x193 1x5 0x193 1x5 0x193 1x5 0x193 1x5"
+    alert_rule_test:
+      - {eval_time: 1201m, alertname: FreshnessBudgetFastBurn, exp_alerts: []}
+      - eval_time: 1201m
+        alertname: FreshnessBudgetSlowBurn
+        exp_alerts:
+          - exp_labels: {dataset: orders, severity: ticket}
+            exp_annotations:
+              summary: orders will miss its monthly objective at this rate
+              runbook: docs/runbook.md#stale-dataset
+
+  - name: a dead exporter is not mistaken for healthy data
+    interval: 1m
+    input_series:
+      - series: dataset_loaded_through_timestamp_seconds{dataset="orders"}
+        values: "0+60x30 _x60"
+      - series: dataset_loaded_through_timestamp_seconds{dataset="payments"}
+        values: "0+60x90"
+      - series: dataset_loaded_through_timestamp_seconds{dataset="customers"}
+        values: "0+60x90"
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: FreshnessMetricMissing
+        exp_alerts:
+          - exp_labels: {dataset: orders, severity: page}
+            exp_annotations:
+              summary: No freshness signal for orders
+              runbook: docs/runbook.md#missing-metric

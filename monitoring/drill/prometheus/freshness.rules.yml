@@ -1,0 +1,60 @@
+# GENERATED from monitoring/prometheus/freshness.rules.yml, every duration divided by 12.
+# Do not edit. Run: python -m reliability.timescale
+groups:
+- name: freshness-targets
+  interval: 5s
+  rules:
+  - record: dataset_freshness_target_seconds
+    expr: vector(300)
+    labels:
+      dataset: orders
+  - record: dataset_freshness_target_seconds
+    expr: vector(75)
+    labels:
+      dataset: payments
+  - record: dataset_freshness_target_seconds
+    expr: vector(7800)
+    labels:
+      dataset: customers
+- name: freshness-sli
+  interval: 5s
+  rules:
+  - record: dataset:stale:bool
+    expr: (time() - dataset_loaded_through_timestamp_seconds) > bool on (dataset) dataset_freshness_target_seconds
+  - record: dataset:stale:ratio_5m
+    expr: avg_over_time(dataset:stale:bool[25s])
+  - record: dataset:stale:ratio_30m
+    expr: avg_over_time(dataset:stale:bool[150s])
+  - record: dataset:stale:ratio_1h
+    expr: avg_over_time(dataset:stale:bool[5m])
+  - record: dataset:stale:ratio_6h
+    expr: avg_over_time(dataset:stale:bool[30m])
+  - record: dataset:stale:ratio_3d
+    expr: avg_over_time(dataset:stale:bool[6h])
+- name: freshness-slo
+  interval: 5s
+  rules:
+  - alert: FreshnessBudgetFastBurn
+    expr: '(dataset:stale:ratio_1h > 14.4 * 0.01 and dataset:stale:ratio_5m > 14.4 * 0.01) or (dataset:stale:ratio_6h > 6 * 0.01 and dataset:stale:ratio_30m > 6 * 0.01)
+
+      '
+    labels:
+      severity: page
+    annotations:
+      summary: '{{ $labels.dataset }} is burning its freshness budget fast'
+      runbook: docs/runbook.md#stale-dataset
+  - alert: FreshnessBudgetSlowBurn
+    expr: dataset:stale:ratio_3d > 0.01 and dataset:stale:ratio_6h > 0.01
+    labels:
+      severity: ticket
+    annotations:
+      summary: '{{ $labels.dataset }} will miss its monthly objective at this rate'
+      runbook: docs/runbook.md#stale-dataset
+  - alert: FreshnessMetricMissing
+    expr: dataset_freshness_target_seconds unless on (dataset) dataset_loaded_through_timestamp_seconds
+    for: 25s
+    labels:
+      severity: page
+    annotations:
+      summary: No freshness signal for {{ $labels.dataset }}
+      runbook: docs/runbook.md#missing-metric

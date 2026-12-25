@@ -1,0 +1,25 @@
+# Drill timing: one minute here stands for twelve in production.
+#   docker compose -f compose.yaml -f compose.drill.yaml up -d
+# The monitoring configuration is generated from the production one, see reliability/timescale.py.
+
+x-drill-env: &drill-env
+  LAB_TIME_SCALE: "12"
+
+services:
+  source:
+    environment: {<<: *drill-env}
+  airflow:
+    environment: {<<: *drill-env}
+  exporter:
+    environment: {<<: *drill-env}
+  prometheus:
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=40d
+      - --rules.alert.resend-delay=5s
+    volumes: ["./monitoring/drill/prometheus:/etc/prometheus:ro"]
+  notifier:
+    environment: {HEARTBEAT_TIMEOUT_SECONDS: "25"}
+  alertmanager:
+    volumes: ["./monitoring/drill/alertmanager:/etc/alertmanager:ro"]

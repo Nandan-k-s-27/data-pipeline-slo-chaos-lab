@@ -1,0 +1,146 @@
+name: slo-chaos-lab
+
+# Production timing. Add compose.drill.yaml to run everything twelve times faster.
+
+x-services-image: &services-image
+  image: slo-chaos-lab-services
+  build: {context: ., dockerfile: docker/services.Dockerfile}
+  restart: unless-stopped
+  mem_limit: 160m
+  security_opt: ["no-new-privileges:true"]
+
+x-lab-env: &lab-env
+  LAB_TIME_SCALE: "1"
+
+services:
+  postgres:
+    image: postgres:18.7
+    # Without an init process PostgreSQL is process 1 and inherits orphans, such as a health check that
+    # timed out. It takes their exit code for a crashed backend and restarts everything.
+    # See docs/postmortems/2026-12-23-health-check-restarted-the-database.md
+    init: true
+    restart: unless-stopped
+    mem_limit: 384m
+    # The keepalives let PostgreSQL notice within 30 seconds that a killed loader is gone,
+    # and with it release the loader's lock. The default is two hours.
+    command: >
+      postgres -c shared_buffers=96MB -c max_connections=80
+      -c tcp_keepalives_idle=15 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3
+    environment:
+      POSTGRES_USER: lab_admin
+      POSTGRES_DB: lab
+      POSTGRES_PASSWORD: ${LAB_ADMIN_PASSWORD:-lab_admin}
+      PIPELINE_PASSWORD: ${PIPELINE_PASSWORD:-pipeline}
+      SOURCE_PASSWORD: ${SOURCE_PASSWORD:-source}
+      EXPORTER_PASSWORD: ${EXPORTER_PASSWORD:-exporter}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:-airflow}
+    ports: ["127.0.0.1:15432:5432"]
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: [CMD, pg_isready, -q, -h, 127.0.0.1, -U, lab_admin, -d, lab]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  source:
+    <<: *services-image
+    command: [python, -m, pipelines.simulator, run]
+    environment:
+      <<: *lab-env
+      LAB_DSN: postgresql://source_app:${SOURCE_PASSWORD:-source}@postgres/lab
+    volumes: ["landing:/landing"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  airflow:
+    image: slo-chaos-lab-airflow
+    build: {context: ., dockerfile: docker/airflow.Dockerfile}
+    command: [bash, /opt/lab/airflow-start.sh]
+    init: true
+    restart: unless-stopped
+    mem_limit: 1400m
+    environment:
+      <<: *lab-env
+      LAB_DSN: postgresql://pipeline:${PIPELINE_PASSWORD:-pipeline}@postgres/lab
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:-airflow}@postgres/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "3"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"   # no login; the port is local only
+      AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "1"
+      AIRFLOW__DAG_PROCESSOR__MIN_FILE_PROCESS_INTERVAL: "300"   # the DAGs are baked into the image
+    ports: ["127.0.0.1:18088:8080"]
+    volumes: ["landing:/landing"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      source: {condition: service_started}   # it creates the landing folders first
+    healthcheck:
+      test: [CMD, curl, -fs, "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  exporter:
+    <<: *services-image
+    command: [python, -m, reliability.exporter]
+    environment:
+      <<: *lab-env
+      LAB_DSN: postgresql://exporter:${EXPORTER_PASSWORD:-exporter}@postgres/lab
+      COMPUTE_RATE_USD_PER_HOUR: ${COMPUTE_RATE_USD_PER_HOUR:-0.35}
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    mem_limit: 256m
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=40d       # the budget looks back 30 days, the default keeps 15
+      - --rules.alert.resend-delay=1m
+    ports: ["127.0.0.1:19090:9090"]
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    restart: unless-stopped
+    mem_limit: 96m
+    ports: ["127.0.0.1:19093:9093"]
+    volumes: ["./monitoring/alertmanager:/etc/alertmanager:ro"]
+
+  notifier:
+    <<: *services-image
+    command: [python, -m, reliability.notifier]
+    environment:
+      NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:-}
+      HEARTBEAT_TIMEOUT_SECONDS: "300"
+      RUNBOOK_BASE_URL: ${RUNBOOK_BASE_URL:-http://localhost:18090}
+    ports: ["127.0.0.1:18090:8090"]
+    volumes: ["notifier-data:/var/lib/notifier"]
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"        # read-only visitors, port is local only
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/dashboards/pipelines.json
+    ports: ["127.0.0.1:13000:3000"]
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/dashboards:ro
+
+volumes:
+  postgres-data:
+  landing:
+  prometheus-data:
+  notifier-data:
