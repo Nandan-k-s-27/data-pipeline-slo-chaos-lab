@@ -26,7 +26,8 @@ def alerts_from_alertmanager(lab: Lab, drill: "Drill", since: datetime) -> str |
 class Drill:
     """One way to break the lab, and how to know that it noticed and that it healed.
 
-    `inject` returns a handle, for example a file name, that `repair` and `evidence` get back.
+    `inject` returns a handle, for example a file name, that `repair` and `evidence` get back. If `inject` was
+    interrupted, `repair` gets an empty one and has to cope with a fault that is there, half there or not there.
     """
 
     number: int
@@ -70,10 +71,11 @@ def is_healthy(lab: Lab, dataset: str, since: datetime | None = None) -> bool:
     try:
         if not lab.is_fresh(dataset, since):
             return False
-    except httpx2.HTTPError:  # Prometheus itself can be what is down, and it answers 503 while it starts
+        with lab.database() as conn:
+            return reconcile(conn, dataset).clean
+    # Prometheus itself can be what is down, and it answers 503 while it starts. So can the database.
+    except (httpx2.HTTPError, psycopg.OperationalError):
         return False
-    with lab.database() as conn:
-        return reconcile(conn, dataset).clean
 
 
 def is_ready(lab: Lab) -> bool:
@@ -111,11 +113,8 @@ def run_drill(
     limit = limit or drill.limit
     check_ready(lab, drill, min_history)
     print(f"{datetime.now(UTC):%H:%M:%S} injecting: {drill.title}", flush=True)
-    handle = drill.inject(lab)
-    # The clock starts when the fault is in place, not while the drill waits for the right moment.
+    handle = ""
     injected_at, started = datetime.now(UTC), time.monotonic()
-    print(f"{injected_at:%H:%M:%S} broken, waiting for an alert", flush=True)
-
     alert: str | None = None
 
     def detected() -> bool:
@@ -127,14 +126,25 @@ def run_drill(
         return alert is not None
 
     try:
+        handle = drill.inject(lab)
+        # The clock starts when the fault is in place, not while the drill waits for the right moment.
+        injected_at, started = datetime.now(UTC), time.monotonic()
+        print(f"{injected_at:%H:%M:%S} broken, waiting for an alert", flush=True)
         detected_after = seconds_until(detected, started, limit)
         print(f"  detected after {detected_after}s by {alert}", flush=True)
         evidence = drill.evidence(lab, handle)
-    finally:  # also after Ctrl+C: a drill must not leave the lab broken
+    finally:  # also after Ctrl+C, even halfway through the injection: a drill must not leave the lab broken
         repair_started, repair_after = datetime.now(UTC), round(time.monotonic() - started, 1)
         drill.repair(lab, handle)
+
+    def recovered() -> bool:
+        try:
+            return is_healthy(lab, drill.dataset, repair_started) and drill.healed(lab)
+        except psycopg.OperationalError:  # the database is restarting, which is no reason to lose the measurement
+            return False
+
     recovered_after = seconds_until(
-        lambda: drill.healed(lab) and is_healthy(lab, drill.dataset, repair_started),
+        recovered,
         started,
         limit=repair_after + 900,
     )

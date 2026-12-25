@@ -1,18 +1,23 @@
 """Customers: the newest full snapshot into data.customers, with missing customers marked inactive."""
 
 import csv
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 
-from pipelines.landing import landing_dir, move_to, waiting_files
+from pipelines.landing import landing_dir, move_to, version, waiting_files
 from reliability.tracking import LoadResult, Run
 
 MIN_SHARE_OF_ACTIVE = 0.5
+CLOCK_TOLERANCE = timedelta(minutes=5)
 
 
 class SnapshotMissing(RuntimeError):
     """The source has not delivered a snapshot since the last load."""
+
+
+class SnapshotFromTheFuture(ValueError):
+    """Loading it would make the data look fresh until that moment, whatever happens before."""
 
 
 class SnapshotTooSmall(ValueError):
@@ -20,15 +25,16 @@ class SnapshotTooSmall(ValueError):
 
 
 def load(run: Run) -> LoadResult:
-    files = waiting_files(landing_dir("customers"), "*.csv")
+    files = {file: version(file) for file in waiting_files(landing_dir("customers"), "*.csv")}
     if not files:
         raise SnapshotMissing("no customer snapshot in the landing area")
-    newest = files[-1]  # a snapshot is complete, so the older ones have nothing to add
+    newest = max(files)  # a snapshot is complete, so the older ones have nothing to add
     as_of = snapshot_time(newest)
+    _refuse_wrong_time(run, newest, as_of)
 
     with newest.open(encoding="utf-8", newline="") as handle:
         rows = [{**row, "as_of": as_of} for row in csv.DictReader(handle)]
-    _refuse_small_snapshot(run, len(rows))
+    _refuse_small_snapshot(run, len({row["customer_id"] for row in rows}))
 
     with run.conn.cursor() as cursor:
         cursor.executemany(
@@ -47,13 +53,21 @@ def load(run: Run) -> LoadResult:
         loaded_through=as_of,  # a snapshot says nothing about changes after it was taken
         rows_read=len(rows),
         rows_written=len(rows),
-        after_commit=[partial(move_to, "archive", file) for file in files],
+        after_commit=[partial(move_to, "archive", file, seen) for file, seen in files.items()],
     )
 
 
 def snapshot_time(file: Path) -> datetime:
     """customers_20261223T101500Z.csv was taken at 10:15 UTC."""
     return datetime.strptime(file.stem.removeprefix("customers_"), "%Y%m%dT%H%M%S%z")
+
+
+def _refuse_wrong_time(run: Run, file: Path, as_of: datetime) -> None:
+    if as_of > datetime.now(UTC) + CLOCK_TOLERANCE:
+        raise SnapshotFromTheFuture(f"{file.name} is dated in the future")
+    row = run.conn.execute("SELECT max(as_of) FROM data.customers").fetchone()
+    if row and row[0] and as_of < row[0]:
+        raise SnapshotMissing(f"{file.name} is older than the snapshot that is already loaded")
 
 
 def _refuse_small_snapshot(run: Run, size: int) -> None:

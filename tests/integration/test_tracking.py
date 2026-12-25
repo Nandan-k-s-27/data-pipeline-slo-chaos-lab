@@ -1,3 +1,5 @@
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import psycopg
@@ -82,3 +84,55 @@ def test_a_run_whose_process_was_killed_is_closed_by_the_next_one(admin: Connect
         ("orders", "success", None),
         ("payments", "running", None),  # another pipeline may really be running
     ]
+
+
+def test_an_error_after_the_commit_does_not_relabel_the_run(
+    admin: Connection, pipeline_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server committed, and the connection was lost before the answer arrived."""
+    real = psycopg.Connection.transaction
+
+    @contextmanager
+    def loses_the_answer(self: Connection) -> Iterator[None]:
+        with real(self):
+            yield
+        raise psycopg.OperationalError("connection lost")
+
+    monkeypatch.setattr(psycopg.Connection, "transaction", loses_the_answer)
+    with pytest.raises(psycopg.OperationalError):
+        run_pipeline("orders", pipeline_dsn, nothing_new)
+    assert admin.execute("SELECT status, error_type FROM ops.pipeline_run").fetchall() == [("success", None)]
+
+
+def test_files_that_cannot_be_moved_away_are_visible(admin: Connection, pipeline_dsn: str) -> None:
+    def run_with(action: Callable[[], None]) -> None:
+        run_pipeline("orders", pipeline_dsn, lambda run: LoadResult(NOW, 1, 1, after_commit=[action]))
+
+    def disk_is_read_only() -> None:
+        raise PermissionError("read-only")
+
+    with pytest.raises(PermissionError):
+        run_with(disk_is_read_only)
+    run_with(lambda: None)
+    checks = """
+        SELECT r.status, q.check_name, q.severity, q.passed
+          FROM ops.quality_result AS q JOIN ops.pipeline_run AS r USING (run_id) ORDER BY r.started_at
+    """
+    assert admin.execute(checks).fetchall() == [
+        ("success", "files_moved", "warn", False),
+        ("success", "files_moved", "warn", True),
+    ]
+
+
+def test_a_failure_does_not_write_the_password_into_the_log(
+    admin: Connection, pipeline_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fails(run: Run) -> LoadResult:
+        raise ValueError("bad value")
+
+    with pytest.raises(ValueError, match="bad value"):
+        run_pipeline("orders", pipeline_dsn, fails)
+    log = capsys.readouterr().out
+    assert "fails" in log, "the traceback is still there"
+    assert "password=" in pipeline_dsn
+    assert "password=" not in log

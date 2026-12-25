@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 import psycopg
 import structlog
+from structlog.tracebacks import ExceptionDictTransformer
 
 Connection = psycopg.Connection[tuple[Any, ...]]
 Severity = Literal["error", "warn"]
@@ -65,7 +66,8 @@ def configure_logging() -> None:
             structlog.contextvars.merge_contextvars,
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
-            structlog.processors.dict_tracebacks,
+            # Without the local variables: one of them is the connection string with the password.
+            structlog.processors.ExceptionRenderer(ExceptionDictTransformer(show_locals=False)),
             structlog.processors.JSONRenderer(),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(logging.INFO),
@@ -104,9 +106,21 @@ def run_pipeline(pipeline: str, dsn: str, load: Callable[[Run], LoadResult]) -> 
             failed_checks=[check.name for check in result.checks if not check.passed],
             loaded_through=result.loaded_through.isoformat(),
         )
-        for action in result.after_commit:
-            action()
+        if result.after_commit:
+            _finish(conn, run_id, result.after_commit)
     return result
+
+
+def _finish(conn: Connection, run_id: uuid.UUID, actions: Sequence[Callable[[], None]]) -> None:
+    """Move the loaded files away. The run stays a success if that fails, because the data is committed. But the
+    next run then reads the same files again, and its row count hides that the source may have gone silent."""
+    moved = False
+    try:
+        for action in actions:
+            action()
+        moved = True
+    finally:
+        _record_checks(conn, run_id, [Check("files_moved", "warn", moved)])
 
 
 def _take_lock(conn: Connection, pipeline: str) -> None:
@@ -131,12 +145,16 @@ def _close_abandoned_runs(conn: Connection, pipeline: str, log: structlog.stdlib
         log.warning("closed abandoned runs", count=closed)
 
 
-def _record_success(conn: Connection, run_id: uuid.UUID, pipeline: str, result: LoadResult) -> None:
+def _record_checks(conn: Connection, run_id: uuid.UUID, checks: Sequence[Check]) -> None:
     with conn.cursor() as cursor:
         cursor.executemany(
             "INSERT INTO ops.quality_result (run_id, check_name, severity, passed) VALUES (%s, %s, %s, %s)",
-            [(run_id, check.name, check.severity, check.passed) for check in result.checks],
+            [(run_id, check.name, check.severity, check.passed) for check in checks],
         )
+
+
+def _record_success(conn: Connection, run_id: uuid.UUID, pipeline: str, result: LoadResult) -> None:
+    _record_checks(conn, run_id, result.checks)
     conn.execute(
         """
         INSERT INTO ops.dataset_freshness AS f (dataset, loaded_through) VALUES (%s, %s)
@@ -157,11 +175,14 @@ def _record_success(conn: Connection, run_id: uuid.UUID, pipeline: str, result: 
 
 
 def _record_failure(conn: Connection, dsn: str, run_id: uuid.UUID, error: BaseException) -> None:
-    """Mark the run as failed. Uses a new connection if the failure took the old one with it."""
+    """Mark the run as failed. Uses a new connection if the failure took the old one with it.
+
+    A run that is no longer "running" was committed, and only the answer got lost. It stays a success.
+    """
     statement = """
         UPDATE ops.pipeline_run
            SET status = 'failed', ended_at = clock_timestamp(), error_type = %s, error_message = %s
-         WHERE run_id = %s
+         WHERE run_id = %s AND status = 'running'
     """
     values = (type(error).__name__, str(error)[:2000], run_id)
     try:

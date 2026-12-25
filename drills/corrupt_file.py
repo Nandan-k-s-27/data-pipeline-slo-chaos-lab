@@ -1,5 +1,6 @@
 """Drill 2: an upload breaks off and leaves half a Parquet file in the landing area."""
 
+import time
 from typing import Any
 
 from drills.lab import Lab
@@ -10,9 +11,28 @@ def inject(lab: Lab) -> str:
     return lab.compose("exec", "-T", "source", "python", "-m", "pipelines.simulator", "emit-truncated")
 
 
+# After an interrupted injection nobody knows the name of the damaged file. It is among the latest ones, or already
+# in quarantine. Sending healthy files again as well does no harm.
+CANDIDATES = """
+SELECT file_name FROM source.order_batch AS b
+ WHERE emitted_at > now() - interval '2 minutes'
+    OR EXISTS (SELECT 1 FROM ops.quarantined_file AS q
+                WHERE q.dataset = 'orders' AND q.file_name = b.file_name AND q.resolved_at IS NULL)
+ ORDER BY batch_id
+"""
+
+
+SETTLE = 5  # seconds. Ctrl+C ends the local docker command, and what it started in the container may go on
+
+
 def repair(lab: Lab, file_name: str) -> None:
     """The source sends the same file again, complete."""
-    lab.compose("exec", "-T", "source", "python", "-m", "pipelines.simulator", "redeliver", file_name)
+    names = [file_name]
+    if not file_name:
+        time.sleep(SETTLE)
+        names = [row[0] for row in lab.rows(CANDIDATES)]
+    for name in names:
+        lab.compose("exec", "-T", "source", "python", "-m", "pipelines.simulator", "redeliver", name)
 
 
 def evidence(lab: Lab, file_name: str) -> dict[str, Any]:
