@@ -301,6 +301,12 @@ def test_the_largest_amount_fits(admin: Connection, pipeline_dsn: str, landing: 
     assert run_pipeline("orders", pipeline_dsn, load_orders).rows_rejected == 0
 
 
+def test_the_total_of_a_day_has_room_for_large_amounts(admin: Connection, pipeline_dsn: str, landing: Path) -> None:
+    write_orders(landing, "orders_a.parquet", *[{"amount": 9_999_999_999.99}] * 200)
+    run_pipeline("orders", pipeline_dsn, load_orders)
+    assert reconcile(admin, "orders") == CLEAN
+
+
 def test_a_snapshot_that_is_replaced_during_the_load_stays(admin: Connection, pipeline_dsn: str, landing: Path) -> None:
     emit_snapshot(admin, NOW)
     [file] = (landing / "customers").glob("*.csv")
