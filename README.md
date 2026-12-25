@@ -148,7 +148,7 @@ refuses until there are 12 minutes of clean history, because a new Prometheus pa
 that for a quick look.
 
 **A demo in three minutes:** open the dashboard and run
-`uv run python -m drills run kill-mid-load --min-history 0`. The page arrives in the
+`uv run python -m drills run kill-mid-load --min-history 0 --round demo`. The page arrives in the
 [inbox](http://localhost:18090), and its link opens the right section of the runbook. The runner starts Airflow again,
 the next run closes the dead one and loads the backlog, and `reconcile` proves that nothing is missing or doubled.
 
