@@ -55,7 +55,7 @@ disallow_untyped_decorators = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q --strict-markers"
+addopts = "-q --strict-markers --import-mode=importlib"  # both test folders have a test_adapters.py
 markers = ["integration: needs PostgreSQL, see LAB_TEST_DSN"]
 
 [tool.coverage.run]
