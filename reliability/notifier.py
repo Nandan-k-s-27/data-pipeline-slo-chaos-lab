@@ -95,6 +95,10 @@ class Inbox:
         return entries
 
 
+class MalformedNotification(ValueError):
+    """The sender made a mistake, and sending it again will not help."""
+
+
 def _is_alert(alert: Any) -> bool:
     if not isinstance(alert, dict) or not isinstance(alert.get("status") or "", str):
         return False
@@ -127,7 +131,7 @@ class Notifier:
         """Handle one Alertmanager webhook call. False if an alert reached nobody and has to be sent again."""
         alerts = payload.get("alerts") or []
         if not isinstance(alerts, list) or not all(_is_alert(alert) for alert in alerts):
-            raise ValueError("not an Alertmanager notification")
+            raise MalformedNotification("not an Alertmanager notification")
         return self._deliver(
             [
                 self._entry(alert.get("status") or "firing", alert.get("labels") or {}, alert.get("annotations") or {})
@@ -296,9 +300,12 @@ def handler_for(notifier: Notifier, heartbeat: Heartbeat) -> type[BaseHTTPReques
                 return
             try:
                 reached = receivers[self.path](payload)
-            except ValueError:
+            except MalformedNotification:
                 self.send_error(HTTPStatus.BAD_REQUEST)
                 return
+            except Exception:  # our mistake, not the sender's: a 4xx answer would make Alertmanager drop the alert
+                log.exception("could not handle a notification")
+                reached = False
             if not reached:  # Alertmanager tries again after a 5xx answer
                 self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
                 return

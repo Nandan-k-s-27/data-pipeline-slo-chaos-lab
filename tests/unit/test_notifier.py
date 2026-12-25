@@ -323,3 +323,15 @@ def test_a_group_of_alerts_is_one_message_that_names_them_all(tmp_path: Path, mo
     assert all(f"[PAGE] test {number} failed" in message for number in range(10))
     assert "[RESOLVED] <orders> is late" in message
     assert len(notifier.inbox.entries()) == 11
+
+
+def test_a_mistake_of_ours_makes_alertmanager_send_the_alert_again(
+    client: httpx2.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a 400 it would drop the alert."""
+
+    def fails(*_: object) -> None:
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(Inbox, "add", fails)
+    assert client.post("/alerts", json={"alerts": [ALERT]}).status_code == 503
