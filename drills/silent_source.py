@@ -26,7 +26,8 @@ def evidence(lab: Lab, _: str) -> dict[str, Any]:
         """
         SELECT count(*) FILTER (WHERE status = 'success'), count(*) FILTER (WHERE status = 'failed')
           FROM (SELECT status FROM ops.pipeline_run
-                 WHERE pipeline = 'payments' AND rows_read = 0 ORDER BY started_at DESC LIMIT 100) AS silent
+                 WHERE pipeline = 'payments' AND coalesce(rows_read, 0) = 0
+                 ORDER BY started_at DESC LIMIT 100) AS silent
         """
     )
     return {"empty_runs_reported_as_success": rows[0][0], "empty_runs_reported_as_failed": rows[0][1]}

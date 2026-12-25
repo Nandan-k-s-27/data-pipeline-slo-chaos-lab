@@ -1,10 +1,17 @@
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
+from typing import ClassVar
 
 import httpx2
+import psycopg
 import pytest
 
+from drills import runner
 from drills.__main__ import DRILLS
+from drills.reconcile import Reconciliation
 from drills.report import insert, table
 from drills.runner import append, first_firing, is_firing, seconds_until
 
@@ -74,3 +81,88 @@ def test_the_report_replaces_only_what_is_between_the_markers() -> None:
 
 def test_drill_numbers_are_unique() -> None:
     assert sorted(drill.number for drill in DRILLS.values()) == [1, 2, 3, 4, 5]
+
+
+class FakeLab:
+    """Remembers the compose commands. The one in `fails_on` breaks off, as Ctrl+C or a timeout would."""
+
+    def __init__(self, fails_on: str) -> None:
+        self.commands: list[str] = []
+        self._fails_on = fails_on
+
+    def compose(self, *arguments: str) -> str:
+        self.commands.append(arguments[0])
+        if arguments[0] == self._fails_on:
+            raise KeyboardInterrupt
+        return ""
+
+
+@pytest.mark.parametrize("name", ["silent-source", "alerting-down"])
+def test_a_drill_that_is_interrupted_while_it_breaks_something_still_repairs_it(
+    name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(runner, "check_ready", lambda *_: None)
+    lab = FakeLab(fails_on="stop")
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_drill(lab, DRILLS[name], "test", 0, out=tmp_path / "results.jsonl")  # type: ignore[arg-type]
+    assert lab.commands == ["stop", "start"]
+
+
+def test_a_corrupt_file_whose_name_was_never_returned_is_sent_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class Interrupted(FakeLab):
+        sent: ClassVar[list[str]] = []
+
+        def compose(self, *arguments: str) -> str:
+            if "emit-truncated" in arguments:
+                raise KeyboardInterrupt  # the file is there, its name got lost
+            self.sent.append(arguments[-1])
+            return ""
+
+        def rows(self, *_: object) -> list[tuple[str]]:
+            return [("orders_00000007.parquet",), ("orders_00000008.parquet",)]
+
+    monkeypatch.setattr(runner, "check_ready", lambda *_: None)
+    monkeypatch.setattr("drills.corrupt_file.SETTLE", 0)
+    lab = Interrupted(fails_on="")
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_drill(lab, DRILLS["corrupt-file"], "test", 0, out=tmp_path / "results.jsonl")  # type: ignore[arg-type]
+    assert lab.sent == ["orders_00000007.parquet", "orders_00000008.parquet"]
+
+
+class RestartingLab(FakeLab):
+    """The database refuses connections. Prometheus works, so the freshness question may still get an answer."""
+
+    def is_fresh(self, *_: object) -> bool:
+        return True
+
+    @contextmanager
+    def database(self) -> Iterator[None]:
+        raise psycopg.OperationalError("the database system is starting up")
+        yield
+
+
+def test_a_database_that_is_restarting_is_not_healthy_and_not_fatal() -> None:
+    assert not runner.is_healthy(RestartingLab(fails_on=""), "orders")  # type: ignore[arg-type]
+
+
+def test_a_database_error_during_the_recovery_does_not_lose_the_measurement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    answers: list[bool | Exception] = [psycopg.OperationalError("starting up"), True]
+
+    def healed(_: object) -> bool:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(runner, "check_ready", lambda *_: None)
+    monkeypatch.setattr(runner, "is_healthy", lambda *_: True)
+    monkeypatch.setattr(runner, "reconcile", lambda *_: Reconciliation(0, 0))
+    monkeypatch.setattr(RestartingLab, "database", lambda _: nullcontext())
+    drill = replace(DRILLS["silent-source"], detect=lambda *_: "Alert", evidence=lambda *_: {}, healed=healed)
+    lab = RestartingLab(fails_on="")
+    found = runner.run_drill(lab, drill, "test", 0, out=tmp_path / "results.jsonl")  # type: ignore[arg-type]
+    assert found["recovered_after_s"] is not None

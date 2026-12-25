@@ -1,5 +1,6 @@
 """Orders: Parquet files from the landing area into data.orders and data.daily_sales."""
 
+import io
 from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path
@@ -8,16 +9,24 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from pipelines.landing import landing_dir, move_to, waiting_files
+from pipelines.landing import landing_dir, move_to, version, waiting_files
 from reliability.checks import volume
 from reliability.tracking import Check, LoadResult, Run
 
 MAX_REJECTED_SHARE = 0.05
-COLUMNS = ["order_id", "customer_id", "amount", "ordered_at"]
+MAX_AMOUNT = 9_999_999_999.99  # numeric(12,2)
+SCHEMA = pa.schema(
+    [
+        ("order_id", pa.int64()),
+        ("customer_id", pa.int64()),
+        ("amount", pa.float64()),
+        ("ordered_at", pa.timestamp("us", tz="UTC")),
+    ]
+)
 
 
 class UnreadableFile(ValueError):
-    """The file is damaged or lacks a column. Trying again will not help; a new delivery will."""
+    """The file is damaged or its columns are wrong. Trying again will not help; a new delivery will."""
 
 
 def load(run: Run) -> LoadResult:
@@ -28,18 +37,19 @@ def load(run: Run) -> LoadResult:
     days: set[date] = set()
     after_commit = []
     for file in waiting_files(landing_dir("orders"), "*.parquet"):
+        seen = version(file)
         try:
             rows = read_orders(file)
         except UnreadableFile as error:
             # One damaged file must not hold up the healthy ones behind it.
             _quarantine(run, file, str(error))
-            after_commit.append(partial(move_to, "quarantine", file))
+            after_commit.append(partial(move_to, "quarantine", file, seen))
             continue
-        good = _write_orders(run, file, rows)
+        good, touched = _write_orders(run, file, rows)
         read += len(rows)
         written += len(good)
-        days |= {row["ordered_at"].astimezone(UTC).date() for row in good}
-        after_commit.append(partial(move_to, "archive", file))
+        days |= touched
+        after_commit.append(partial(move_to, "archive", file, seen))
     _refresh_daily_sales(run, days)
 
     return LoadResult(
@@ -57,13 +67,26 @@ def load(run: Run) -> LoadResult:
 
 
 def read_orders(file: Path) -> list[dict[str, Any]]:
+    content = file.read_bytes()  # outside the try: a disk that cannot be read says nothing about the file
     try:
-        rows: list[dict[str, Any]] = pq.read_table(file, columns=COLUMNS).to_pylist()
-    except pa.ArrowException as error:
+        table = pq.read_table(io.BytesIO(content))
+        if missing := set(SCHEMA.names) - set(table.column_names):
+            raise UnreadableFile(f"the columns {sorted(missing)} are missing, found {sorted(table.column_names)}")
+        rows: list[dict[str, Any]] = table.select(SCHEMA.names).cast(SCHEMA).to_pylist()
+    except (pa.ArrowException, OSError, ValueError, OverflowError) as error:  # depends on which byte is damaged
         raise UnreadableFile(str(error)) from error
-    if rows and rows[0].keys() != set(COLUMNS):
-        raise UnreadableFile(f"expected the columns {COLUMNS}, found {sorted(rows[0])}")
     return rows
+
+
+def problem(row: dict[str, Any]) -> str | None:
+    """Why a row cannot be loaded, or None if it can."""
+    for column in SCHEMA.names:
+        if row[column] is None:
+            return f"{column} is missing"
+    # Written so that NaN, for which every comparison is false, is refused.
+    if not 0 <= row["amount"] <= MAX_AMOUNT:
+        return "amount is negative, too large or not a number"
+    return None
 
 
 def _quarantine(run: Run, file: Path, reason: str) -> None:
@@ -87,10 +110,22 @@ def _open_quarantine(run: Run) -> int:
     return int(row[0]) if row else 0
 
 
-def _write_orders(run: Run, file: Path, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Write the valid rows and return them. The others are kept in ops.rejected_row."""
-    good = [row for row in rows if row["amount"] is not None and row["amount"] >= 0]
-    bad = [row for row in rows if row["amount"] is None or row["amount"] < 0]
+def _write_orders(run: Run, file: Path, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[date]]:
+    """Write the valid rows and return them with the days they touch. The others are kept in ops.rejected_row."""
+    good, bad = [], []
+    for position, row in enumerate(rows):
+        if reason := problem(row):
+            key = f"{file.name}#{position}" if row["order_id"] is None else str(row["order_id"])
+            bad.append((key, reason, run.run_id))
+        else:
+            good.append(row)
+    days = {row["ordered_at"].astimezone(UTC).date() for row in good}
+    # An order that moves to another day also changes the total of the day that it leaves.
+    left = run.conn.execute(
+        "SELECT DISTINCT (ordered_at AT TIME ZONE 'UTC')::date FROM data.orders WHERE order_id = ANY (%s)",
+        ([row["order_id"] for row in good],),
+    )
+    days |= {day for (day,) in left}
     with run.conn.cursor() as cursor:
         # The key makes a reload harmless: the same file gives the same rows, never a second copy.
         cursor.executemany(
@@ -106,21 +141,22 @@ def _write_orders(run: Run, file: Path, rows: list[dict[str, Any]]) -> list[dict
         cursor.executemany(
             """
             INSERT INTO ops.rejected_row (dataset, business_key, reason, run_id)
-            VALUES ('orders', %s, 'amount is missing or negative', %s)
+            VALUES ('orders', %s, %s, %s)
             ON CONFLICT (dataset, business_key) DO NOTHING
             """,
-            [(str(row["order_id"]), run.run_id) for row in bad],
+            bad,
         )
     run.conn.execute(
         "UPDATE ops.quarantined_file SET resolved_at = now() WHERE dataset = 'orders' AND file_name = %s",
         (file.name,),
     )
     run.log.info("file loaded", file=file.name, rows=len(rows), rejected=len(bad))
-    return good
+    return good, days
 
 
 def _refresh_daily_sales(run: Run, days: set[date]) -> None:
     """Recompute the touched days from the orders. Adding to the old totals would count a rerun twice."""
+    run.conn.execute("DELETE FROM data.daily_sales WHERE sales_date = ANY (%s)", (list(days),))
     run.conn.execute(
         """
         INSERT INTO data.daily_sales (sales_date, order_count, revenue)
@@ -128,8 +164,6 @@ def _refresh_daily_sales(run: Run, days: set[date]) -> None:
           FROM data.orders
          WHERE (ordered_at AT TIME ZONE 'UTC')::date = ANY (%s)
          GROUP BY 1
-        ON CONFLICT (sales_date) DO UPDATE
-           SET order_count = EXCLUDED.order_count, revenue = EXCLUDED.revenue
         """,
         (list(days),),
     )

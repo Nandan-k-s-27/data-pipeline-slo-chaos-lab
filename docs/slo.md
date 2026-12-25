@@ -11,8 +11,8 @@
 The targets are code: [`freshness.rules.yml`](../monitoring/prometheus/freshness.rules.yml).
 
 **How they were chosen.** Each target leaves room for the schedule plus something going wrong once. Orders can miss
-three runs and payments two before anybody is affected. Customers has two spare hours, so its retries are spread over 80
-minutes instead of being used up at once. In a real team the number starts with the reader: how old can the data be
+three runs and payments two before anybody is affected. Customers has one to two spare hours, because a snapshot can be
+an hour old when it is loaded. Its retries are spread over 80 minutes instead of being used up at once. In a real team the number starts with the reader: how old can the data be
 before a decision made with it is wrong? These readers are invented, so these numbers are too.
 
 ## What is measured
@@ -37,6 +37,9 @@ before a decision made with it is wrong? These readers are invented, so these nu
 | `HeartbeatLost` | the always-firing `Watchdog` stops arriving for 5 minutes | page |
 
 A page means that a person is needed now. Everything else is a ticket.
+
+`PipelineRunStuck`, `PipelineFailing` and `QualityCheckFailing` keep firing for 10 minutes after their cause is gone. Without that, a dead
+exporter would announce every open problem as resolved, five minutes before `FreshnessMetricMissing` says otherwise.
 
 **The target sets the floor.** A stalled `orders` load pages 60 minutes plus about 9 minutes after it stopped: it has
 to become stale first, and then burn 2% of the budget. The cause alerts are there because of that floor, and the
@@ -66,4 +69,6 @@ If the answer is "nothing" twice, change the rule.
 
 - **A new Prometheus is jumpy.** Until a window is full, a few bad minutes are a large share of it. With one hour of
   history, the 6-hour rule fires after 4 stale minutes instead of 22. The drill runner waits for enough history.
+- **A scrape reads the whole run history.** With 140,000 runs, about a year, it takes one to two seconds. It gives up
+  after 2.5, so [delete old runs](runbook.md#old-runs) before that.
 - **Blind time is not charged.** While the exporter or Prometheus is down, no minutes are counted as stale.

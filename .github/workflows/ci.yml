@@ -61,9 +61,33 @@ jobs:
               check-config /a/alertmanager.yml
           done
 
+  production-settings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      COMPOSE_FILE: compose.yaml:compose.prod.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - name: Nothing starts with a default password
+        run: |
+          if docker compose config --quiet; then
+            echo "compose.prod.yaml accepted missing passwords" && exit 1
+          fi
+      - name: The settings are valid
+        run: docker compose config --quiet
+        env:
+          LAB_ADMIN_PASSWORD: a
+          PIPELINE_PASSWORD: b
+          SOURCE_PASSWORD: c
+          EXPORTER_PASSWORD: d
+          AIRFLOW_DB_PASSWORD: e
+          GRAFANA_ADMIN_PASSWORD: f
+          NOTIFY_WEBHOOK_URL: https://chat.example/hook
+
   drill:
     # Breaks the real stack and fails if nobody notices.
-    needs: [python, monitoring]
+    needs: [python, monitoring, production-settings]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:

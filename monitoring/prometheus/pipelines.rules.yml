@@ -7,24 +7,28 @@ groups:
       - alert: PipelineRunStuck
         expr: pipeline_running_seconds > on (pipeline) 3 * pipeline_typical_duration_seconds
         for: 5m                        # loads take seconds, and three times almost nothing is almost nothing
+        keep_firing_for: 10m           # if the exporter dies, "resolved" would be a lie. FreshnessMetricMissing takes over
         labels: {severity: page}
         annotations:
           summary: "A run of {{ $labels.pipeline }} takes far longer than usual or is dead"
           runbook: docs/runbook.md#stuck-run
       - alert: PipelineFailing
         expr: pipeline_consecutive_failures >= 3      # a retry that succeeds needs no human
+        keep_firing_for: 10m
         labels: {severity: page}
         annotations:
           summary: "{{ $labels.pipeline }} keeps failing with {{ $labels.error_type }}"
           runbook: docs/runbook.md#failing-pipeline
       - alert: QualityCheckFailing
         expr: quality_check_failing{severity="error"} == 1
+        keep_firing_for: 10m
         labels: {severity: page}
         annotations:
           summary: "{{ $labels.pipeline }} fails the check {{ $labels.check }}: readers may be missing data"
           runbook: docs/runbook.md#failing-quality-check
       - alert: QualityCheckFailing
         expr: quality_check_failing{severity="warn"} == 1
+        keep_firing_for: 10m
         labels: {severity: ticket}
         annotations:
           summary: "{{ $labels.pipeline }} fails the check {{ $labels.check }}"

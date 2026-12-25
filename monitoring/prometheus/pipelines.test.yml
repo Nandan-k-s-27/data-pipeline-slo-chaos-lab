@@ -20,10 +20,11 @@ tests:
   - name: one slow run does not page
     interval: 1m
     input_series:
-      - {series: 'pipeline_running_seconds{pipeline="orders"}', values: "_x10 30+60x3 _x20"}
+      - {series: 'pipeline_running_seconds{pipeline="orders"}', values: "_x10 30+60x3 stale"}   # the exporter drops it when the run ends
       - {series: 'pipeline_typical_duration_seconds{pipeline="orders"}', values: "4x31"}
     alert_rule_test:
       - {eval_time: 14m, alertname: PipelineRunStuck, exp_alerts: []}
+      - {eval_time: 17m, alertname: PipelineRunStuck, exp_alerts: []}
       - {eval_time: 20m, alertname: PipelineRunStuck, exp_alerts: []}
 
   - name: a retry that succeeds needs no human, three failures in a row do
@@ -60,6 +61,37 @@ tests:
             exp_annotations:
               summary: orders fails the check rejected_share
               runbook: docs/runbook.md#failing-quality-check
+
+  - name: a problem is not reported as resolved because the exporter went away
+    interval: 1m
+    input_series:
+      - {series: 'pipeline_consecutive_failures{pipeline="payments",error_type="KeyError"}', values: "3x10 stale"}
+      - {series: 'quality_check_failing{pipeline="orders",check="volume",severity="error"}', values: "1x10 stale"}
+      - {series: 'pipeline_running_seconds{pipeline="customers"}', values: "30+60x10 stale"}
+      - {series: 'pipeline_typical_duration_seconds{pipeline="customers"}', values: "4x10 stale"}
+    alert_rule_test:
+      - eval_time: 17m
+        alertname: PipelineRunStuck
+        exp_alerts:
+          - exp_labels: {pipeline: customers, severity: page}
+            exp_annotations:
+              summary: A run of customers takes far longer than usual or is dead
+              runbook: docs/runbook.md#stuck-run
+      - eval_time: 17m                 # by now FreshnessMetricMissing has taken over
+        alertname: PipelineFailing
+        exp_alerts:
+          - exp_labels: {pipeline: payments, error_type: KeyError, severity: page}
+            exp_annotations:
+              summary: payments keeps failing with KeyError
+              runbook: docs/runbook.md#failing-pipeline
+      - eval_time: 17m
+        alertname: QualityCheckFailing
+        exp_alerts:
+          - exp_labels: {pipeline: orders, check: volume, severity: page}
+            exp_annotations:
+              summary: "orders fails the check volume: readers may be missing data"
+              runbook: docs/runbook.md#failing-quality-check
+      - {eval_time: 22m, alertname: PipelineFailing, exp_alerts: []}
 
   - name: the heartbeat always fires
     interval: 1m

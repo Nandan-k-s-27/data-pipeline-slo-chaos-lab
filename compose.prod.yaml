@@ -1,0 +1,24 @@
+# Production settings: no default passwords, and a login for Airflow and Grafana.
+#   docker compose -f compose.yaml -f compose.prod.yaml up -d
+# Compose refuses to start while one of the variables is missing. See "Production" in the README.
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${LAB_ADMIN_PASSWORD:?set it in .env}
+      PIPELINE_PASSWORD: ${PIPELINE_PASSWORD:?set it in .env}
+      SOURCE_PASSWORD: ${SOURCE_PASSWORD:?set it in .env}
+      EXPORTER_PASSWORD: ${EXPORTER_PASSWORD:?set it in .env}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set it in .env}
+  airflow:
+    environment:
+      # The user is "admin". Airflow makes the password up and writes it to its log on the first start.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "false"
+  notifier:
+    environment:
+      NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:?an alert that only reaches the local inbox wakes nobody}
+  grafana:
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set it in .env}

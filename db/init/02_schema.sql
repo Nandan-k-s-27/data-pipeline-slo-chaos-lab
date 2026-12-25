@@ -43,7 +43,7 @@ CREATE INDEX orders_ordered_at ON data.orders (ordered_at);
 CREATE TABLE data.daily_sales (
     sales_date  date          PRIMARY KEY,
     order_count bigint        NOT NULL,
-    revenue     numeric(14,2) NOT NULL
+    revenue     numeric(18,2) NOT NULL   -- wider than an amount, because it is a sum
 );
 
 CREATE TABLE data.payments (
