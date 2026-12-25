@@ -8,8 +8,9 @@ Open a database session with:
 docker compose exec postgres psql -U lab_admin lab
 ```
 
-Commands assume the timing overlay is set in `.env` through `COMPOSE_FILE`. If it is not, add
-`-f compose.yaml -f compose.drill.yaml` to each `docker compose` command.
+If the lab was started with `-f` options, add the same ones to each `docker compose` command here. With others, a
+service would restart with the wrong timing. Nothing has to be added if `COMPOSE_FILE` is set in `.env`, or if the lab
+runs with production timing.
 
 ## Stale dataset
 
@@ -78,7 +79,15 @@ SELECT pid, state, wait_event_type, now() - xact_start AS open_for, left(query, 
 | A row with `wait_event_type` `Lock` | Someone blocks it. `SELECT pg_blocking_pids(<pid>);` shows who |
 | A row that is `active` | It is slow, not dead. Look at the row counts of earlier runs before you stop it |
 
-The next run closes the dead entry by itself, with the error type `Abandoned`. Nothing has to be cleaned up: the
+**An imported run** (dbt, Databricks, Data Factory) has no process here. The next import updates it. If the platform no
+longer reports it, close it by hand:
+
+```sql
+UPDATE ops.pipeline_run SET status = 'failed', ended_at = now(), error_type = 'Abandoned'
+ WHERE pipeline = '<name>' AND status = 'running';
+```
+
+The next run of our own pipelines closes the dead entry by itself, with the error type `Abandoned`. Nothing has to be cleaned up: the
 half-finished load was never committed.
 
 **Tell users:** not needed if the next run succeeds before the dataset becomes stale.
@@ -101,7 +110,9 @@ SELECT started_at, error_type, error_message
 | `InsufficientPrivilege` | A grant is missing. The message names the table. Compare with the grants at the end of `db/init/02_schema.sql` and restore it, for example `GRANT INSERT ON data.payments TO pipeline;` |
 | `OperationalError`, `AdminShutdown` | The database is away or restarted. `docker compose ps postgres` |
 | `PipelineAlreadyRunning` | Not a run of its own, only in the Airflow log. See [Stuck run](#stuck-run) |
-| `SnapshotMissing` | The source has not delivered customers. Ask the source team |
+| `SnapshotMissing` | The source has not delivered customers, or only a snapshot older than the loaded one. Ask the source team. Also the answer to a rerun right after a success, and then harmless |
+| `SnapshotFromTheFuture` | The date in the file name is wrong. Remove the file from the landing area, it blocks the ones before it |
+| `FileNotFoundError` | The landing folder is gone. Is the volume mounted? `docker compose exec airflow ls /landing` |
 | `SnapshotTooSmall` | The delivery is incomplete. Do not force it: it would deactivate most customers |
 | `Abandoned` | The process was killed. Look for memory limits or restarts: `docker compose ps airflow` |
 
@@ -119,6 +130,7 @@ After the fix nothing else is needed. The next run loads the whole backlog.
 |---|---|---|
 | `no_quarantined_files` | error | A file was unreadable and set aside. See below |
 | `volume` | error | The source delivers far less than usual. Is it running? `docker compose ps source`. If the drop is real and permanent, the check accepts it after half a week |
+| `files_moved` | warn | The data is loaded, but its files could not be moved to `archive` or `quarantine`, so every run reads them again and `volume` cannot notice a silent source. Check the rights and the free space in `/landing` |
 | `rejected_share` | warn | More than 5% of the orders were refused. `SELECT * FROM ops.rejected_row ORDER BY rejected_at DESC LIMIT 20;` |
 
 **A quarantined file.** Find it, and ask the source to send it again under the same name:
@@ -135,13 +147,16 @@ docker compose exec source python -m pipelines.simulator redeliver <file_name>
 The check passes as soon as the new file has loaded. If the source can never deliver it, close it by hand and write
 down why: `UPDATE ops.quarantined_file SET resolved_at = now() WHERE file_name = '<file_name>';`
 
+**A dbt test that no longer exists** keeps its last result. If that was a failure, remove it:
+`DELETE FROM ops.quality_result WHERE check_name = '<check>';`
+
 **Prove that nothing is missing:** `uv run python -m drills reconcile`
 
 **Tell users:** yes. Freshness looks fine on the dashboard, so nobody else will.
 
 ## Heartbeat lost
 
-**Alert:** `HeartbeatLost` (page). It comes from the notifier, not from Prometheus.
+**Alert:** `HeartbeatLost` (page). It comes from the notifier, not from Prometheus, and is repeated every four hours.
 
 **Meaning:** the alerting chain is broken. **No other alert will arrive**, so check the data by hand as well.
 
@@ -157,3 +172,22 @@ down why: `UPDATE ops.quarantined_file SET resolved_at = now() WHERE file_name =
 look at `ops.pipeline_run` for what happened in between.
 
 **Tell users:** no, unless the manual check finds stale data.
+
+## Old runs
+
+**No alert.** Do this about once a year, or when scrapes take longer than two seconds:
+
+```sql
+BEGIN;
+CREATE TEMPORARY TABLE old_run ON COMMIT DROP AS
+  SELECT run_id FROM ops.pipeline_run AS r
+   WHERE started_at < now() - interval '90 days' AND status <> 'running'
+     AND NOT EXISTS (SELECT 1 FROM ops.rejected_row AS x WHERE x.run_id = r.run_id)
+     AND NOT EXISTS (SELECT 1 FROM ops.quarantined_file AS x WHERE x.run_id = r.run_id);
+DELETE FROM ops.quality_result WHERE run_id IN (SELECT run_id FROM old_run);
+DELETE FROM ops.pipeline_run WHERE run_id IN (SELECT run_id FROM old_run);
+COMMIT;
+```
+
+Runs that refused rows or files stay, because the reconciliation needs those records. Prometheus takes the smaller
+counters for a restart, so the success rate, the quality score and the cost panel are off for the next seven days.
