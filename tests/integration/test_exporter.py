@@ -1,9 +1,11 @@
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from prometheus_client import CollectorRegistry
 from psycopg.conninfo import make_conninfo
 
+from reliability.adapters import RunRecord, store
 from reliability.exporter import OpsCollector
 from reliability.tracking import Check, Connection, LoadResult, Run, run_pipeline
 
@@ -76,3 +78,27 @@ def test_without_a_database_the_freshness_signal_disappears() -> None:
     registry.register(OpsCollector("host=127.0.0.1 port=9 dbname=nothing", usd_per_hour=0.5))
     assert registry.get_sample_value("ops_database_up") == 0
     assert registry.get_sample_value("dataset_loaded_through_timestamp_seconds", {"dataset": "orders"}) is None
+
+
+def test_a_check_that_reports_another_severity_replaces_its_old_result(
+    admin: Connection, metrics: CollectorRegistry
+) -> None:
+    """dbt says "warn" when a test with that severity fails, and does not mention the severity when it passes."""
+    for hour, check in enumerate([Check("recent", "warn", False), Check("recent", "error", True)]):
+        start = NOW + timedelta(hours=hour)
+        store(admin, [RunRecord(str(hour), "sales", start, start, checks=[check])], freshness=False)
+    label = {"pipeline": "sales", "check": "recent"}
+    assert metrics.get_sample_value("quality_check_failing", {**label, "severity": "warn"}) is None
+    assert metrics.get_sample_value("quality_check_failing", {**label, "severity": "error"}) == 0
+    failed = {**label, "severity": "warn", "result": "failed"}
+    assert metrics.get_sample_value("quality_checks_total", failed) == 1
+
+
+def test_slow_queries_together_stay_within_the_scrape_timeout(
+    admin: Connection, metrics: CollectorRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for query in ("FRESHNESS", "RUNS", "CHECKS"):  # each is quick enough, their sum is not
+        monkeypatch.setattr(f"reliability.exporter.{query}", "SELECT 1 FROM pg_sleep(2) AS s WHERE s::text IS NULL")
+    started = time.monotonic()
+    assert metrics.get_sample_value("ops_database_up") == 0
+    assert time.monotonic() - started < 5, "Prometheus gives up after 5 seconds, and then does not know why"

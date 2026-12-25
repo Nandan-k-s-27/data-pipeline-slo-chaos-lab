@@ -8,6 +8,7 @@ import os
 import signal
 import threading
 from collections.abc import Iterable, Iterator
+from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -37,12 +38,12 @@ SELECT pipeline,
 """
 
 TYPICAL_DURATION = """
-SELECT pipeline, percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM ended_at - started_at))
-  FROM (SELECT pipeline, started_at, ended_at,
-               row_number() OVER (PARTITION BY pipeline ORDER BY started_at DESC) AS newest
-          FROM ops.pipeline_run WHERE status = 'success') AS runs
- WHERE newest <= 50
- GROUP BY pipeline
+SELECT p.pipeline, percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM r.ended_at - r.started_at))
+  FROM (SELECT DISTINCT pipeline FROM ops.pipeline_run) AS p
+ CROSS JOIN LATERAL (SELECT started_at, ended_at FROM ops.pipeline_run
+                      WHERE pipeline = p.pipeline AND status = 'success'
+                      ORDER BY started_at DESC LIMIT 50) AS r
+ GROUP BY p.pipeline
 """
 
 FAILURES_IN_A_ROW = """
@@ -56,14 +57,12 @@ SELECT p.pipeline, count(f.run_id),
  GROUP BY p.pipeline
 """
 
+# One pass without sorting, because this table grows with every run. The latest result is picked in Python.
 CHECKS = """
-SELECT r.pipeline, q.check_name, q.severity,
-       count(*) FILTER (WHERE q.passed),
-       count(*) FILTER (WHERE NOT q.passed),
-       (array_agg(q.passed ORDER BY r.started_at DESC))[1]
+SELECT r.pipeline, q.check_name, q.severity, q.passed, count(*), max(r.started_at)
   FROM ops.quality_result AS q
   JOIN ops.pipeline_run AS r USING (run_id)
- GROUP BY r.pipeline, q.check_name, q.severity
+ GROUP BY r.pipeline, q.check_name, q.severity, q.passed
 """
 
 
@@ -80,12 +79,12 @@ class OpsCollector(Collector):
     def collect(self) -> Iterator[Metric]:
         up = GaugeMetricFamily("ops_database_up", "1 if the last scrape could read the ops tables")
         try:
-            # connect_timeout and statement_timeout stay below the scrape timeout.
+            # Together, connect_timeout and transaction_timeout stay below the scrape timeout of 5 seconds.
+            # One transaction for all queries, because a limit for each of them would allow their sum.
             with psycopg.connect(
                 self._database,
-                autocommit=True,
                 connect_timeout=2,
-                options="-c statement_timeout=3000",
+                options="-c transaction_timeout=2500",
                 application_name="exporter",
             ) as conn:
                 metrics = [*self._freshness(conn), *self._runs(conn), *self._failures(conn), *self._checks(conn)]
@@ -149,10 +148,20 @@ class OpsCollector(Collector):
         labels = ["pipeline", "check", "severity"]
         results = CounterMetricFamily("quality_checks", "Check results", labels=[*labels, "result"])
         failing = GaugeMetricFamily("quality_check_failing", "1 if the latest result is a failure", labels=labels)
-        for pipeline, check, severity, passed, failed, latest_passed in conn.execute(CHECKS):
-            results.add_metric([pipeline, check, severity, "passed"], passed)
-            results.add_metric([pipeline, check, severity, "failed"], failed)
-            failing.add_metric([pipeline, check, severity], 0 if latest_passed else 1)
+        counts: dict[tuple[str, str, str], dict[bool, int]] = {}
+        latest: dict[tuple[str, str], tuple[datetime, str, bool]] = {}
+        for pipeline, check, severity, passed, count, last in conn.execute(CHECKS):
+            counts.setdefault((pipeline, check, severity), {})[passed] = count
+            newest = latest.get((pipeline, check))
+            if newest is None or last > newest[0]:
+                latest[pipeline, check] = (last, severity, passed)
+        for key, by_result in counts.items():
+            results.add_metric([*key, "passed"], by_result.get(True, 0))
+            results.add_metric([*key, "failed"], by_result.get(False, 0))
+        # One sample for each check, with the severity it had last. An importer can report another one than before,
+        # and a failure under the old severity would never be replaced by a success.
+        for (pipeline, check), (_, severity, passed) in latest.items():
+            failing.add_metric([pipeline, check, severity], 0 if passed else 1)
         return [results, failing]
 
 

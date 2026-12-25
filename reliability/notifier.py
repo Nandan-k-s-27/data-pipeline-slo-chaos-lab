@@ -33,6 +33,11 @@ log = structlog.get_logger("notifier")
 RUNBOOK = Path(__file__).resolve().parent.parent / "docs" / "runbook.md"
 MAX_BODY = 1_000_000
 SHOWN = 200
+RETRY_AFTER = (1, 2)  # seconds between the attempts to reach the chat
+CHAT_TIMEOUT = 5.0
+CHAT_BUDGET = 6.0  # seconds in which attempts may start. Alertmanager waits 10 or more, then sends everything again
+REPEAT_AFTER = 48  # timeouts, which makes 4 hours: the repeat_interval that Alertmanager uses for a page
+CHECK_EVERY = 1.0
 
 PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width"><title>{title}</title>
@@ -69,14 +74,47 @@ class Inbox:
         self._lock = threading.Lock()
 
     def add(self, entry: dict[str, Any]) -> None:
-        with self._lock, self._file.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry) + "\n")
+        with self._lock, self._file.open("ab+") as handle:
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":  # half a line, from a full disk or a killed container
+                    handle.write(b"\n")
+            handle.write(json.dumps(entry).encode() + b"\n")
 
     def entries(self) -> list[dict[str, Any]]:
         with self._lock:
             if not self._file.exists():
                 return []
-            return [json.loads(line) for line in self._file.read_text(encoding="utf-8").splitlines()]
+            lines = self._file.read_text(encoding="utf-8", errors="replace").splitlines()
+        entries = []
+        for line in lines:
+            try:
+                entries.append(json.loads(line))
+            except ValueError:  # one unreadable entry must not hide the others
+                log.warning("skipped an unreadable line in the inbox")
+        return entries
+
+
+def _is_alert(alert: Any) -> bool:
+    if not isinstance(alert, dict) or not isinstance(alert.get("status") or "", str):
+        return False
+    labels, annotations = alert.get("labels") or {}, alert.get("annotations") or {}
+    if not isinstance(labels, dict) or not isinstance(annotations, dict):
+        return False
+    return all(isinstance(annotations.get(key) or "", str) for key in ("summary", "runbook"))
+
+
+def _may_pass(error: Exception) -> bool:
+    """Is it worth asking again? A wrong address stays wrong, and a message without an answer may have arrived."""
+    if isinstance(error, httpx2.HTTPStatusError):
+        return error.response.status_code == HTTPStatus.TOO_MANY_REQUESTS or error.response.is_server_error
+    return isinstance(error, httpx2.TransportError) and not isinstance(error, httpx2.ReadTimeout)
+
+
+def _chat_text(entry: dict[str, Any]) -> str:
+    severity = str(entry["labels"].get("severity") or "none").upper()
+    head = "RESOLVED" if entry["status"] == "resolved" else severity
+    return f"[{head}] {entry['summary']}\nRunbook: {entry['runbook_url']}"
 
 
 class Notifier:
@@ -85,23 +123,43 @@ class Notifier:
         self._runbook_base_url = runbook_base_url.rstrip("/")
         self._chat_url = chat_url
 
-    def receive(self, payload: dict[str, Any]) -> None:
-        """Handle one Alertmanager webhook call."""
-        for alert in payload.get("alerts", []):
-            self.notify(alert.get("status", "firing"), alert.get("labels", {}), alert.get("annotations", {}))
+    def receive(self, payload: dict[str, Any]) -> bool:
+        """Handle one Alertmanager webhook call. False if an alert reached nobody and has to be sent again."""
+        alerts = payload.get("alerts") or []
+        if not isinstance(alerts, list) or not all(_is_alert(alert) for alert in alerts):
+            raise ValueError("not an Alertmanager notification")
+        return self._deliver(
+            [
+                self._entry(alert.get("status") or "firing", alert.get("labels") or {}, alert.get("annotations") or {})
+                for alert in alerts
+            ]
+        )
 
-    def notify(self, status: str, labels: dict[str, str], annotations: dict[str, str]) -> None:
-        entry = {
+    def notify(self, status: str, labels: dict[str, str], annotations: dict[str, str]) -> bool:
+        """Send one notification of our own. False if it reached nobody."""
+        return self._deliver([self._entry(status, labels, annotations)])
+
+    def _entry(self, status: str, labels: dict[str, str], annotations: dict[str, str]) -> dict[str, Any]:
+        return {
             "received_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
             "status": status,
             "labels": labels,
-            "summary": annotations.get("summary", ""),
-            "runbook_url": self.runbook_url(annotations.get("runbook", "")),
+            "summary": annotations.get("summary") or "",
+            "runbook_url": self.runbook_url(annotations.get("runbook") or ""),
         }
-        self.inbox.add(entry)
-        log.info("notification", **entry)
-        if self._chat_url:
-            self._post_to_chat(entry)
+
+    def _deliver(self, entries: list[dict[str, Any]]) -> bool:
+        """Try the inbox and the chat, each on its own. False if an entry was taken by neither."""
+        kept = True
+        for entry in entries:
+            log.info("notification", **entry)
+            try:
+                self.inbox.add(entry)
+            except OSError as error:  # a full disk is when the chat is needed most
+                log.error("inbox did not accept the notification", error=str(error))
+                kept = False
+        told = self._post_to_chat(entries) if self._chat_url and entries else False
+        return kept or told
 
     def runbook_url(self, reference: str) -> str:
         """docs/runbook.md#stale-dataset becomes a link that opens."""
@@ -109,14 +167,26 @@ class Notifier:
         page = "runbook" if path.endswith("runbook.md") else path
         return f"{self._runbook_base_url}/{page}#{anchor}" if reference else ""
 
-    def _post_to_chat(self, entry: dict[str, Any]) -> None:
-        severity = entry["labels"].get("severity", "none").upper()
-        head = "RESOLVED" if entry["status"] == "resolved" else severity
-        text = f"[{head}] {entry['summary']}\nRunbook: {entry['runbook_url']}"
-        try:
-            httpx2.post(str(self._chat_url), json={"text": text}, timeout=5).raise_for_status()
-        except httpx2.HTTPError as error:  # the inbox has it; a broken chat must not stop the next alert
-            log.error("chat did not accept the notification", error=type(error).__name__)
+    def _post_to_chat(self, entries: list[dict[str, Any]]) -> bool:
+        """One message for all entries, so that a slow chat gets the last of them as well."""
+        text = "\n".join(_chat_text(entry) for entry in entries)
+        text = text.encode(errors="replace").decode()  # JSON can hold characters that UTF-8 cannot
+        deadline = time.monotonic() + CHAT_BUDGET
+        for wait in (*RETRY_AFTER, None):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                log.error("no time left to tell the chat")
+                break
+            try:
+                answer = httpx2.post(str(self._chat_url), json={"text": text}, timeout=min(CHAT_TIMEOUT, remaining))
+                answer.raise_for_status()
+                return True
+            except (httpx2.HTTPError, httpx2.InvalidURL) as error:  # must not stop the next alert
+                log.error("chat did not accept the notification", error=type(error).__name__)
+                if wait is None or not _may_pass(error):
+                    break
+            time.sleep(wait)
+        return False
 
 
 class Heartbeat:
@@ -137,33 +207,50 @@ class Heartbeat:
         self._timeout = timeout
         self._clock = clock
         self._last = clock()  # a heartbeat that never starts is as bad as one that stops
-        self._lost = False
-        self._lock = threading.Lock()
+        self._reported: float | None = None  # when somebody was last told that it is lost
+        self._lock = threading.Lock()  # for the time of the last beat, held for a moment only
+        self._reporting = threading.Lock()  # so that two threads do not report the same change
 
-    def beat(self, payload: dict[str, Any]) -> None:
-        if payload.get("status") != "firing":  # Alertmanager saying "it resolved" means that it stopped
-            return
-        with self._lock:
-            self._last = self._clock()
-        self.check()
+    def beat(self, payload: dict[str, Any]) -> bool:
+        if payload.get("status") == "firing":  # Alertmanager saying "it resolved" means that it stopped
+            with self._lock:
+                self._last = self._clock()
+            self.check()
+        return True
 
     def check(self) -> None:
-        with self._lock:
-            lost = self._clock() - self._last > self._timeout
-            changed, self._lost = lost != self._lost, lost
-        if changed:
-            self._notifier.notify("firing" if lost else "resolved", self.LABELS, self.ANNOTATIONS)
+        """Report a change, and repeat the alarm while it lasts. What reached nobody is tried again next time."""
+        if not self._reporting.acquire(blocking=False):  # the next check comes in a second; a beat must not wait
+            return
+        try:
+            with self._lock:
+                now = self._clock()
+                lost = now - self._last > self._timeout
+            if lost and (self._reported is None or now - self._reported >= REPEAT_AFTER * self._timeout):
+                if self._notifier.notify("firing", self.LABELS, self.ANNOTATIONS):
+                    self._reported = now
+            elif (
+                not lost
+                and self._reported is not None
+                and self._notifier.notify("resolved", self.LABELS, self.ANNOTATIONS)
+            ):
+                self._reported = None
+        finally:
+            self._reporting.release()
 
     def watch(self) -> None:
         while True:
-            self.check()
-            time.sleep(1)
+            try:
+                self.check()
+            except Exception:  # nobody would notice that this thread is gone, so nothing may end it
+                log.exception("heartbeat check failed")
+            time.sleep(CHECK_EVERY)
 
 
 def inbox_page(entries: Iterable[dict[str, Any]]) -> str:
     rows = "".join(
         f"<tr><td>{escape(entry['received_at'])}</td><td>{escape(entry['status'])}</td>"
-        f"<td>{escape(entry['labels'].get('severity', ''))}</td><td>{escape(entry['summary'])}</td>"
+        f"<td>{escape(str(entry['labels'].get('severity') or ''))}</td><td>{escape(entry['summary'])}</td>"
         f'<td><a href="{escape(entry["runbook_url"], quote=True)}">runbook</a></td></tr>'
         for entry in entries
     )
@@ -186,24 +273,39 @@ def handler_for(notifier: Notifier, heartbeat: Heartbeat) -> type[BaseHTTPReques
                 self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
             if not 0 < length <= MAX_BODY:
                 self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE if length else HTTPStatus.LENGTH_REQUIRED)
                 return
+            body = self.rfile.read(length)  # before any answer, or the sender may see a reset instead of it
+            if self.headers.get("Origin"):  # sent by browsers only: a web page must not be able to forge an alert
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
             try:
-                payload = json.loads(self.rfile.read(length))
-            except ValueError:
+                payload = json.loads(body)
+            except (ValueError, RecursionError):
                 self.send_error(HTTPStatus.BAD_REQUEST)
                 return
             receivers = {"/alerts": notifier.receive, "/heartbeat": heartbeat.beat}
             if self.path not in receivers or not isinstance(payload, dict):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
-            receivers[self.path](payload)
+            try:
+                reached = receivers[self.path](payload)
+            except ValueError:
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if not reached:  # Alertmanager tries again after a 5xx answer
+                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+                return
             self._send("ok", "text/plain")
 
         def _send(self, text: str, content_type: str) -> None:
-            body = text.encode()
+            body = text.encode(errors="replace")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", f"{content_type}; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

@@ -27,6 +27,7 @@ class RunRecord:
     error_message: str | None = None
     rows_written: int | None = None
     checks: Sequence[Check] = ()
+    proves_freshness: bool = True  # False if the run succeeded without building all the data
 
     @property
     def run_id(self) -> uuid.UUID:
@@ -50,7 +51,7 @@ def store(conn: Connection, records: Iterable[RunRecord], *, freshness: bool) ->
     with conn.transaction():
         for record in records:
             _store_run(conn, record)
-            if freshness and record.status == "success":
+            if freshness and record.status == "success" and record.proves_freshness:
                 _advance_freshness(conn, record)
             stored += 1
     return stored

@@ -9,6 +9,9 @@ from reliability.tracking import Check
 # https://docs.getdbt.com/reference/artifacts/run-results-json
 BROKEN = {"error", "runtime error", "partial success"}
 TEST_PREFIXES = ("test.", "unit_test.")
+HOOK_PREFIX = "operation."
+BUILDING = {"build", "run", "retry", "snapshot"}  # compile, docs generate and others write the same file
+BUILT = {"success", "no-op"}
 
 
 def run_from_results(document: dict[str, Any], pipeline: str) -> RunRecord:
@@ -17,7 +20,7 @@ def run_from_results(document: dict[str, Any], pipeline: str) -> RunRecord:
     results = document["results"]
     # A failing test is a finding about the data. Only something that could not run is a failed run.
     broken = [result for result in results if result["status"] in BROKEN]
-    written = [_rows(result) for result in results if not result["unique_id"].startswith(TEST_PREFIXES)]
+    models = [result for result in results if not result["unique_id"].startswith((*TEST_PREFIXES, HOOK_PREFIX))]
     return RunRecord(
         external_id=metadata["invocation_id"],
         pipeline=pipeline,
@@ -25,8 +28,12 @@ def run_from_results(document: dict[str, Any], pipeline: str) -> RunRecord:
         ended_at=ended_at,
         error_type="DbtNodeError" if broken else None,
         error_message="; ".join(f"{r['unique_id']}: {r['message']}" for r in broken)[:2000] or None,
-        rows_written=sum(written),
+        rows_written=sum(_rows(result) for result in models),
         checks=[_check(r) for r in results if r["unique_id"].startswith(TEST_PREFIXES) and r["status"] in _VERDICTS],
+        # `dbt test` builds nothing, and `dbt build` skips the models behind a failed test. Neither is new data.
+        proves_freshness=document.get("args", {}).get("which") in BUILDING
+        and bool(models)
+        and all(model["status"] in BUILT for model in models),
     )
 
 

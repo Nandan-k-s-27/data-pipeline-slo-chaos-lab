@@ -26,3 +26,8 @@ def test_freshness_follows_the_start_of_successful_runs_only(admin: Connection) 
 def test_freshness_can_be_left_alone(admin: Connection) -> None:
     store(admin, [RunRecord("1", "sales", START, END)], freshness=False)
     assert admin.execute("SELECT count(*) FROM ops.dataset_freshness").fetchone() == (0,)
+
+
+def test_a_run_that_built_nothing_does_not_move_freshness(admin: Connection) -> None:
+    store(admin, [RunRecord("1", "sales", START, END, proves_freshness=False)], freshness=True)
+    assert admin.execute("SELECT count(*) FROM ops.dataset_freshness").fetchone() == (0,)

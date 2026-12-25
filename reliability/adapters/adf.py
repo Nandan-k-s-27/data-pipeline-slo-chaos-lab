@@ -15,7 +15,7 @@ RUNS_KQL = """
 ADFPipelineRun
 | where TimeGenerated > ago({days}d)
 | summarize arg_max(TimeGenerated, PipelineName, Start, End, Status, ErrorCode, ErrorMessage) by RunId
-| project RunId, PipelineName, Start, End, Status, ErrorCode, ErrorMessage
+| project RunId, TimeGenerated, PipelineName, Start, End, Status, ErrorCode, ErrorMessage
 """
 
 SUCCEEDED = "Succeeded"
@@ -34,12 +34,14 @@ def to_records(rows: Iterable[dict[str, Any]], pipelines: dict[str, str]) -> lis
             continue
         finished = row["Status"] not in UNFINISHED
         failed = finished and row["Status"] != SUCCEEDED
+        # A run that ended without saying when, ended at the latest when this was logged.
+        end = row["End"] or row.get("TimeGenerated") or row["Start"]
         records.append(
             RunRecord(
                 external_id=row["RunId"],
                 pipeline=pipelines[row["PipelineName"]],
                 started_at=datetime.fromisoformat(row["Start"]),
-                ended_at=datetime.fromisoformat(row["End"]) if finished else None,
+                ended_at=datetime.fromisoformat(end) if finished else None,
                 error_type=(row["ErrorCode"] or row["Status"]) if failed else None,
                 error_message=row["ErrorMessage"] or None if failed else None,
             )

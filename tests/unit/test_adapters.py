@@ -8,8 +8,9 @@ from reliability.adapters import RunRecord, adf, databricks, dbt
 from reliability.tracking import Check
 
 
-def dbt_results(*results: dict[str, object]) -> dict[str, object]:
+def dbt_results(*results: dict[str, object], command: str = "build") -> dict[str, object]:
     return {
+        "args": {"which": command},
         "metadata": {"generated_at": "2026-12-23T10:01:00.000000Z", "invocation_id": "abc"},
         "elapsed_time": 60.0,
         "results": [{"message": None, "adapter_response": {}, **result} for result in results],
@@ -124,3 +125,42 @@ def test_the_same_external_run_always_gets_the_same_id() -> None:
     start = datetime(2026, 12, 23, tzinfo=UTC)
     assert RunRecord("1", "sales", start).run_id == RunRecord("1", "sales", start, ended_at=start).run_id
     assert RunRecord("1", "sales", start).run_id != RunRecord("1", "orders", start).run_id
+
+
+BUILT = {"unique_id": "model.a", "status": "success"}
+HOOK = {"unique_id": "operation.sales.on-run-start-0", "status": "success"}
+
+
+@pytest.mark.parametrize(
+    ("results", "proves_it"),
+    [
+        ([BUILT, {"unique_id": "test.unique", "status": "fail"}], True),
+        ([BUILT, {"unique_id": "model.b", "status": "skipped"}], False),  # a test before it failed
+        ([{"unique_id": "test.unique", "status": "pass"}], False),  # `dbt test` builds nothing
+        ([HOOK, {"unique_id": "test.unique", "status": "pass"}], False),
+        ([HOOK, BUILT], True),
+        ([], False),
+    ],
+)
+def test_only_a_dbt_run_that_built_everything_proves_freshness(
+    results: list[dict[str, object]], proves_it: bool
+) -> None:
+    record = dbt.run_from_results(dbt_results(*results), "sales")
+    assert (record.status, record.proves_freshness) == ("success", proves_it)
+
+
+def test_an_adf_run_without_an_end_does_not_stop_the_import() -> None:
+    start, seen = "2026-12-23T01:00:00Z", "2026-12-23T01:05:00Z"
+    row = {"RunId": "r1", "PipelineName": "p", "Start": start, "End": None, "Status": "Cancelled"}
+    row |= {"ErrorCode": "", "ErrorMessage": "", "TimeGenerated": seen}
+    [record] = adf.to_records([row], {"p": "orders"})
+    assert (record.status, record.ended_at) == ("failed", datetime.fromisoformat(seen))
+    assert "project RunId, TimeGenerated" in adf.runs_query(7)
+
+
+@pytest.mark.parametrize(
+    ("command", "proves_it"), [("run", True), ("retry", True), ("generate", False), ("show", False)]
+)
+def test_dbt_commands_that_only_look_at_models_prove_nothing(command: str, proves_it: bool) -> None:
+    """They write a run_results.json too, with every model as "success"."""
+    assert dbt.run_from_results(dbt_results(BUILT, command=command), "sales").proves_freshness is proves_it
