@@ -9,7 +9,7 @@ from drills.runner import RESULTS, Drill
 
 README = Path(__file__).resolve().parent.parent / "README.md"
 START, END = "<!-- drills:start -->", "<!-- drills:end -->"
-ROUNDS = ("before", "after")
+ROUNDS = ("before", "audit", "after")  # "audit" ran after the changes, but without waiting for clean history
 
 
 def table(drills: Iterable[Drill], results: Sequence[dict[str, Any]]) -> str:
